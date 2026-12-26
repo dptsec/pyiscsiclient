@@ -1,0 +1,18 @@
+[project]
+name = "pyiscsiclient"
+version = "0.1.0"
+description = "Pure-Python, read-only iSCSI initiator"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["pyiscsiclient"]
+
+[tool.ruff.lint]
+select = ["E", "F", "UP", "B", "A", "C4", "PIE", "Q", "RET", "SIM", "RUF", "W"]
+ignore = ["E501"]
