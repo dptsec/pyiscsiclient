@@ -37,7 +37,7 @@ client.logout()
 client.disconnect()
 ```
 
-`login()` returns the `AuthMethod` the target selected. It offers `CHAP,None` when a username is given and `None` otherwise; pass `auth_methods` to offer a different list or order of preference.
+`login()` returns the authentication that was performed, `"CHAP"` or `"None"`. It offers `CHAP,None` when a username is given and `None` otherwise; pass `auth_methods` to offer a different list or order of preference.
 
 Login redirects ("target moved") are followed, up to 5 in a row, by reconnecting to the `TargetAddress` the target returns.
 

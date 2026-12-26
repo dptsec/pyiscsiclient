@@ -8,6 +8,11 @@ from dataclasses import dataclass, field
 
 DEFAULT_INITIATOR = "iqn.2026-12.com.github.dptsec:pyiscsiclient"
 MAX_REDIRECTS = 5
+# Limits on what a target can make the client buffer
+MAX_TEXT = 1 << 24
+MAX_BLOCK_SIZE = 1 << 20
+# Flat addressing names at most this many LUNs
+MAX_LUNS = 16384
 
 # Opcodes: https://www.rfc-editor.org/rfc/rfc7143#section-11.2.1.2
 OP_NOP_OUT, OP_SCSI_CMD, OP_LOGIN_REQ, OP_TEXT_REQ, OP_LOGOUT_REQ = 0x00, 0x01, 0x03, 0x04, 0x06
@@ -123,8 +128,10 @@ def decode_binary(value):
 
 def parse_address(address):
     """TargetAddress to (host, port): https://www.rfc-editor.org/rfc/rfc7143#section-13.8"""
-    host, port = re.fullmatch(r"\[?(.+?)\]?(?::(\d+))?(?:,\d+)?", address).groups()
-    return host, int(port or 3260)
+    match = re.fullmatch(r"\[?(.+?)\]?(?::(\d+))?(?:,\d+)?", address)
+    if not match:
+        raise IscsiError(f"Malformed TargetAddress: {address!r}")
+    return match[1], int(match[2] or 3260)
 
 
 def encode_lun(lun):
@@ -148,7 +155,9 @@ class IscsiClient:
 
     def connect(self, sock=None, address=None):
         """Connect to the portal, to another (host, port) such as a redirect, or adopt a connected socket"""
-        self.sock = sock or socket.create_connection(address or (self.host, self.port), self.timeout)
+        # Where the connection goes: the portal unless a redirect was followed
+        self.address = address or (self.host, self.port)
+        self.sock = sock or socket.create_connection(self.address, self.timeout)
         self.itt = 0
         self.cmdsn = 1
         self.exp_statsn = 0
@@ -213,6 +222,8 @@ class IscsiClient:
             self.send_pdu(OP_LOGIN_REQ | IMMEDIATE, flags, self.login_itt, struct.pack(">4xII", self.cmdsn, self.exp_statsn), text, self.isid + bytes(2))
             pdu = self.recv_pdu(OP_LOGIN_RESP)
             data += pdu.data
+            if len(data) > MAX_TEXT:
+                raise IscsiError("Login response is too large")
             status = struct.unpack_from(">H", pdu.header, 36)[0]
             if status:
                 raise LoginError(status, dict(decode_text(data)).get("TargetAddress"))
@@ -235,7 +246,7 @@ class IscsiClient:
         """
         Log in to a target, or open a discovery session when no target is given, following login redirects.
         auth_methods is offered in order of preference and defaults to CHAP,None with a username and None without.
-        Returns the AuthMethod the target selected and raises ChapRequired when it is CHAP and no username was given.
+        Returns the authentication performed, "CHAP" or "None", and raises ChapRequired when the target wants CHAP and no username was given.
         """
         auth_methods = auth_methods or (("CHAP", "None") if username else ("None",))
         for _ in range(MAX_REDIRECTS):
@@ -256,18 +267,25 @@ class IscsiClient:
         keys = {"InitiatorName": self.initiator_name, "SessionType": "Normal" if target else "Discovery", "AuthMethod": ",".join(auth_methods)}
         if target:
             keys["TargetName"] = target
-        transit, self.params = self.login_request(keys, SECURITY, None if "CHAP" in auth_methods else OPERATIONAL)
+        # Ask to transit at once; a target that selects CHAP answers without the T bit (RFC 7143 appendix B)
+        transit, self.params = self.login_request(keys, SECURITY, OPERATIONAL)
         method = self.params.get("AuthMethod", "None")
-        if method == "CHAP":
+        if transit:
+            # The target left the security stage at once, so it authenticates nothing whichever method it named
+            method = "None"
+        elif method == "CHAP":
             if not username:
                 raise ChapRequired("Target requires CHAP authentication")
             # https://www.rfc-editor.org/rfc/rfc7143#section-12.1.3
             _, challenge = self.login_request({"CHAP_A": ",".join(map(str, CHAP_ALGORITHMS))}, SECURITY)
-            digest = hashlib.new(CHAP_ALGORITHMS[int(challenge["CHAP_A"], 0)], bytes([int(challenge["CHAP_I"], 0)]) + (secret or "").encode() + decode_binary(challenge["CHAP_C"]))
+            try:
+                digest = hashlib.new(CHAP_ALGORITHMS[int(challenge["CHAP_A"], 0)], bytes([int(challenge["CHAP_I"], 0)]) + (secret or "").encode() + decode_binary(challenge["CHAP_C"]))
+            except (KeyError, ValueError) as e:
+                raise IscsiError(f"Malformed CHAP challenge: {e!r}") from e
             self.params.update(self.login_stage({"CHAP_N": username, "CHAP_R": f"0x{digest.hexdigest()}"}, SECURITY, OPERATIONAL))
         elif method != "None":
             raise IscsiError(f"Target did not accept an offered AuthMethod: {method}")
-        elif not transit:
+        else:
             self.params.update(self.login_stage({}, SECURITY, OPERATIONAL))
 
         keys = {"HeaderDigest": "None", "DataDigest": "None", "MaxRecvDataSegmentLength": 262144}
@@ -302,6 +320,8 @@ class IscsiClient:
             self.cmdsn += 1
             pdu = self.recv_pdu(OP_TEXT_RESP)
             data += pdu.data
+            if len(data) > MAX_TEXT:
+                raise IscsiError("SendTargets response is too large")
             if pdu.flags & 0x80:
                 break
             # Long response: continue with empty requests carrying the target's tag
@@ -348,11 +368,11 @@ class IscsiClient:
 
     def report_luns(self):
         """REPORT LUNS, as the LUN numbers to pass to the other commands"""
-        data = self.scsi_command(0, struct.pack(">B5xI2x", 0xA0, 4096), 4096)
-        length = 8 + struct.unpack_from(">I", data)[0]
+        data = self.scsi_command(0, struct.pack(">B5xI2x", 0xA0, 4096), 4096).ljust(8, b"\x00")
+        length = 8 + min(struct.unpack_from(">I", data)[0], 8 * MAX_LUNS)
         if length > len(data):
             data = self.scsi_command(0, struct.pack(">B5xI2x", 0xA0, length), length)
-        return [struct.unpack_from(">H", data, offset)[0] for offset in range(8, min(length, len(data)), 8)]
+        return [struct.unpack_from(">H", data, offset)[0] for offset in range(8, min(length, len(data)) - 7, 8)]
 
     def inquiry(self, lun):
         """Standard INQUIRY"""
@@ -361,12 +381,17 @@ class IscsiClient:
 
     def read_capacity(self, lun):
         """Return (block count, block size), using READ CAPACITY(16) when the LUN exceeds 32-bit LBAs"""
-        last_lba, block_size = struct.unpack(">II", self.scsi_command(lun, struct.pack(">B9x", 0x25), 8))
+        last_lba, block_size = struct.unpack(">II", self.scsi_command(lun, struct.pack(">B9x", 0x25), 8).ljust(8, b"\x00"))
         if last_lba == 0xFFFFFFFF:
-            last_lba, block_size = struct.unpack_from(">QI", self.scsi_command(lun, struct.pack(">BB8xI2x", 0x9E, 0x10, 32), 32))
+            last_lba, block_size = struct.unpack_from(">QI", self.scsi_command(lun, struct.pack(">BB8xI2x", 0x9E, 0x10, 32), 32).ljust(12, b"\x00"))
+        if not 0 < block_size <= MAX_BLOCK_SIZE:
+            raise IscsiError(f"Target reported an unusable block size: {block_size}")
         return last_lba + 1, block_size
 
     def read(self, lun, lba, blocks, block_size=512):
         """Read blocks in one READ(10) or READ(16) command; keep each call within the target's transfer limit"""
         cdb = struct.pack(">BxIxHx", 0x28, lba, blocks) if lba + blocks <= 1 << 32 and blocks < 1 << 16 else struct.pack(">BxQI2x", 0x88, lba, blocks)
-        return self.scsi_command(lun, cdb, blocks * block_size)
+        data = self.scsi_command(lun, cdb, blocks * block_size)
+        if len(data) != blocks * block_size:
+            raise IscsiError(f"Short read: {len(data)} of {blocks * block_size} bytes")
+        return data

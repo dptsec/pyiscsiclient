@@ -21,10 +21,14 @@ def block(lba):
 class FakeTarget(threading.Thread):
     """Minimal in-process target, written from RFC 7143, that also checks the initiator's sequence numbers"""
 
-    def __init__(self, sock, chap=None, redirect=None):
+    def __init__(self, sock, chap=None, redirect=None, lax=False, challenge=None, block_size=BLOCK_SIZE):
         super().__init__(daemon=True)
         self.sock = sock
         self.chap = chap
+        # Name the initiator's first AuthMethod without enforcing it, as LIO does with authentication off
+        self.lax = lax
+        self.challenge = challenge or f"0x{CHALLENGE.hex()}"
+        self.block_size = block_size
         self.redirect = redirect
         # Start near the wrap to exercise it
         self.statsn = 0xFFFFFFFE
@@ -93,11 +97,11 @@ class FakeTarget(threading.Thread):
         if self.redirect:
             reply, status = {"TargetAddress": self.redirect}, 0x0101
         elif "AuthMethod" in keys:
-            allowed = "CHAP" if self.chap else "None"
-            reply["AuthMethod"] = allowed if allowed in keys["AuthMethod"].split(",") else "Reject"
+            allowed, offered = "CHAP" if self.chap else "None", keys["AuthMethod"].split(",")
+            reply["AuthMethod"] = offered[0] if self.lax else allowed if allowed in offered else "Reject"
             transit = transit and not self.chap
         elif "CHAP_A" in keys:
-            reply = {"CHAP_A": 5, "CHAP_I": 7, "CHAP_C": f"0x{CHALLENGE.hex()}"}
+            reply = {"CHAP_A": 5, "CHAP_I": 7, "CHAP_C": self.challenge}
         elif "CHAP_R" in keys:
             expected = hashlib.md5(b"\x07" + self.chap[1].encode() + CHALLENGE).hexdigest()
             if (keys["CHAP_N"], keys["CHAP_R"]) != (self.chap[0], f"0x{expected}"):
@@ -129,7 +133,7 @@ class FakeTarget(threading.Thread):
         elif cdb[0] == 0x25:
             data = struct.pack(">II", 0xFFFFFFFF, BLOCK_SIZE)
         elif cdb[0] == 0x9E:
-            data = struct.pack(">QI20x", BLOCKS - 1, BLOCK_SIZE)
+            data = struct.pack(">QI20x", BLOCKS - 1, self.block_size)
         else:
             lba, count = struct.unpack_from(">IxH", cdb, 2) if cdb[0] == 0x28 else struct.unpack_from(">QI", cdb, 2)
             data = b"".join(block(lba + index) for index in range(count))
@@ -198,6 +202,30 @@ class ClientTest(unittest.TestCase):
         client = self.session()
         self.assertEqual(client.login(TARGET, "user", "secret"), "None")
         client.logout()
+
+    def test_named_method_not_enforced(self):
+        client = self.session(lax=True)
+        self.assertEqual(client.login(TARGET, "user", "secret"), "None")
+        client.logout()
+
+    def test_malformed_challenge(self):
+        client = self.session(chap=("user", "secret"), challenge="0xzz")
+        with self.assertRaisesRegex(IscsiError, "Malformed CHAP challenge"):
+            client.login(TARGET, "user", "secret")
+
+    def test_unusable_block_size(self):
+        for block_size in (0, 0xFFFFFFFF):
+            client = self.session(block_size=block_size)
+            client.login(TARGET)
+            with self.assertRaisesRegex(IscsiError, "unusable block size"):
+                client.read_capacity(0)
+            client.disconnect()
+
+    def test_short_read(self):
+        client = self.session()
+        client.login(TARGET)
+        with self.assertRaisesRegex(IscsiError, "Short read"):
+            client.read(0, 0, 2, 2 * BLOCK_SIZE)
 
     def test_redirect(self):
         client = self.session(redirect="[2001:db8::9]:3261,2")
